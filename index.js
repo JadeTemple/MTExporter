@@ -1,15 +1,8 @@
 const express = require('express');
 const bodyParser = require('body-parser');
-const Redis = require('ioredis');
 const client = require('prom-client');
 
 const app = express();
-const redis = new Redis({
-  host: '127.0.0.1',
-  port: 6379,
-  password: 'myAwesomeEncode2012',
-  db: 2
-});
 
 app.use(bodyParser.urlencoded({ extended: true }));
 
@@ -48,44 +41,47 @@ register.registerMetric(mt4_open_trades);
 register.registerMetric(mt4_rate_bid);
 register.registerMetric(mt4_rate_ask);
 
-// Cache for symbol metrics
-const rateBidMetrics = {};
-const rateAskMetrics = {};
+// In-memory store (replaces Redis)
+let account = {
+  balance: 0,
+  equity: 0,
+  margin_free: 0
+};
+
+let openOrderIDs = [];   // array of ticket strings
+let orders = {};         // { [ticket]: { [field]: value, ... } }
+
+let rates = {};          // { [symbol]: { bid?: number, ask?: number } }
 
 app.post('/mt4data', async (req, res) => {
   const body = req.body;
-  //console.log(body)
 
   // Save account info
-  await redis.set('mt4:account:balance', parseFloat(body.balance || 0));
-  await redis.set('mt4:account:equity', parseFloat(body.equity || 0));
-  await redis.set('mt4:account:margin_free', parseFloat(body.margin_free || 0));
+  account.balance = parseFloat(body.balance || 0);
+  account.equity = parseFloat(body.equity || 0);
+  account.margin_free = parseFloat(body.margin_free || 0);
 
   // Save open trades
-const openOrderIDs = [];
+  const newOpenOrderIDs = [];
+  const newOrders = {};
 
-for (const key in body) {
-  const match = key.match(/^order_(\d+)_(.+)$/);
-  if (match) {
-    const [_, ticket, field] = match;
-    openOrderIDs.push(ticket);
+  for (const key in body) {
+    const match = key.match(/^order_(\d+)_(.+)$/);
+    if (match) {
+      const [_, ticket, field] = match;
+      newOpenOrderIDs.push(ticket);
 
-    const redisKey = `mt4:order:${ticket}`;
-    
-    await redis.hset(redisKey, field, body[key]);
-    
-    // Set expiry to 4 hours (1440 seconds)
-    await redis.expire(redisKey, 14400);
+      if (!newOrders[ticket]) {
+        newOrders[ticket] = {};
+      }
+      newOrders[ticket][field] = body[key];
+    }
   }
-}
 
-if (openOrderIDs.length > 0) {
-  await redis.del('mt4:orders:open');
-  await redis.rpush('mt4:orders:open', ...openOrderIDs);
-
-  // Optional: set expiry on list of open orders as well
-  await redis.expire('mt4:orders:open', 14400);
-}
+  if (newOpenOrderIDs.length > 0) {
+    openOrderIDs = newOpenOrderIDs;
+    orders = newOrders;
+  }
 
   // Save exchange rates
   for (const key in body) {
@@ -95,7 +91,10 @@ if (openOrderIDs.length > 0) {
       const symbol = symbolRaw.replace(/_/g, '.'); // undo underscore replacement
       const value = parseFloat(body[key]);
 
-      await redis.set(`mt4:rates:${symbol}:${side}`, value);
+      if (!rates[symbol]) {
+        rates[symbol] = {};
+      }
+      rates[symbol][side] = value;
     }
   }
 
@@ -105,49 +104,36 @@ if (openOrderIDs.length > 0) {
 // Prometheus metrics endpoint
 app.get('/metrics', async (req, res) => {
   // Set account metrics
-  const [balance, equity, marginFree] = await Promise.all([
-    redis.get('mt4:account:balance'),
-    redis.get('mt4:account:equity'),
-    redis.get('mt4:account:margin_free')
-  ]);
-
-  mt4_balance.set(parseFloat(balance || 0));
-  mt4_equity.set(parseFloat(equity || 0));
-  mt4_margin_free.set(parseFloat(marginFree || 0));
+  mt4_balance.set(account.balance);
+  mt4_equity.set(account.equity);
+  mt4_margin_free.set(account.margin_free);
 
   // Count trades
-  const openTrades = await redis.lrange('mt4:orders:open', 0, -1);
-  mt4_open_trades.set(openTrades.length);
+  mt4_open_trades.set(openOrderIDs.length);
 
   // Dynamic trade info
-  for (const ticket of openTrades) {
-  const trade = await redis.hgetall(`mt4:order:${ticket}`);
-  if (trade && trade.symbol) {
-    mt4_trade_info.labels(
-      ticket,
-      trade.symbol,
-      trade.type == '0' ? 'BUY' : 'SELL',
-      trade.lots || '0'
-    ).set(1); // Set to 1 to indicate trade exists
+  for (const ticket of openOrderIDs) {
+    const trade = orders[ticket];
+    if (trade && trade.symbol) {
+      mt4_trade_info.labels(
+        ticket,
+        trade.symbol,
+        trade.type == '0' ? 'BUY' : 'SELL',
+        trade.lots || '0'
+      ).set(1); // Set to 1 to indicate trade exists
+    }
   }
-}
 
   // Exchange rate metrics
-  // Inside /metrics route
-const keys = await redis.keys('mt4:rates:*');
-for (const key of keys) {
-  const parts = key.split(':');
-  const symbol = parts[2];
-  const side = parts[3];
-  const val = parseFloat(await redis.get(key));
-
-  if (side === 'bid') {
-    mt4_rate_bid.set({ symbol }, val);
-  } else if (side === 'ask') {
-    mt4_rate_ask.set({ symbol }, val);
+  for (const symbol in rates) {
+    const r = rates[symbol];
+    if (r.bid !== undefined) {
+      mt4_rate_bid.set({ symbol }, r.bid);
+    }
+    if (r.ask !== undefined) {
+      mt4_rate_ask.set({ symbol }, r.ask);
+    }
   }
-}
-
 
   res.set('Content-Type', register.contentType);
   res.end(await register.metrics());

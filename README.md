@@ -2,6 +2,8 @@
 
 This is a Prometheus-compatible exporter that scrapes and exposes **live MT4 trading metrics**, such as exchange rates, trade positions, account stats, and more — all in `/metrics` format.
 
+It runs **standalone** with no external dependencies (no Redis required). Data is stored in-memory.
+
 Originally developed by MoNoRi-Chan, the feline anarcho-capitalist coder of the late-stage financial underworld.
 
 ---
@@ -29,9 +31,8 @@ mt4_trade_info{ticket=\"460842232\",symbol=\"AUDUSDc\",type=\"BUY\",lots=\"0.05\
 
 ## 🧩 Requirements
 
-- Redis backend (used as temporary storage by the data push agent)  
 - Node.js 18+ environment  
-- MT4 plugin / bridge that pushes real-time trade data to Redis  
+- MT4 plugin / bridge that pushes real-time trade data (HTTP POST to the exporter)  
 - Prometheus 2.x  
 
 ---
@@ -40,7 +41,7 @@ mt4_trade_info{ticket=\"460842232\",symbol=\"AUDUSDc\",type=\"BUY\",lots=\"0.05\
 
 - **Must run on port 80** (required by some brokers/MT4 bridge tools due to hardcoded endpoints)  
 - Metrics are exposed over **HTTP or HTTPS** – if you're running behind reverse proxies like NGINX or Cloudflare, ensure `/metrics` is not being cached or blocked  
-- Uses Redis `keys()` command which may be **slow** with large datasets  
+- Data is stored **in-memory** and is lost on restart (suitable for live monitoring, not historical storage)  
 - **Duplicate metric registration crash** if `.set()` is called repeatedly without caching the metric instance  
 - Doesn't currently support MT5 (because MetaQuotes said 🖕 to open systems)
 
